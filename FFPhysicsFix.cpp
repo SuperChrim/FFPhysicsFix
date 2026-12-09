@@ -1,15 +1,29 @@
 // FFPhysicsFix.asi
 // Fatal Frame: Maiden of Black Water (PC) - frame-rate independent character physics.
 //
-// The game reads a physics-speed float once per rendered frame without scaling it by
-// frame time. The game already computes a frame scale (1.0 = one frame at 30 fps) in
-// xmm0 at that point, so this plugin makes the read return  value * xmm0  (capped).
+// Three independent fixes (all on by default, each can be switched off in the ini):
+//
+// 1. Breast physics. The game reads a physics-speed float once per rendered frame without
+//    scaling it by frame time. The game already computes a frame scale (1.0 = one frame at
+//    30 fps) in xmm0 at that point, so this plugin makes the read return value * xmm0 (capped).
+//
+// 2. Hair / skirt / bow jitter. The cloth solver runs fixed 1/60 s steps (at most one per
+//    frame) but, before every step, estimated the character's acceleration from a single
+//    frame's movement. At high frame rates that estimate is tiny-dt noise. The fix makes the
+//    estimate only on frames that actually step, using the time elapsed since the last step.
+//
+// 3. Wind on hair / skirt / bow. The wind vector pushed into every cloth object grows as the
+//    frame time shrinks. The fix scales it by frame time * 30 (so 30 fps = original strength,
+//    never more than that).
 //
 // Load it with an ASI loader (e.g. Ultimate ASI Loader). Writes FFPhysicsFix.log next
 // to the .asi. Optional FFPhysicsFix.ini:
 //   [Settings]
 //   Enabled=1
 //   MaxValue=0.5
+//   FixBreast=1
+//   FixClothJitter=1
+//   FixWind=1
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -35,23 +49,104 @@ static void Log(const char* fmt, ...) {
     fclose(f);
 }
 
-// call exe+4061 (E8 42 02 76 FF) ; movss xmm3,[rbx+60] ; movaps xmm1,xmm6 ; movaps xmm9,xmm10
-static const uint8_t kPattern[] = {
+// ---------------------------------------------------------------------------------------
+// Patterns. The game's code is only readable after its DRM wrapper has run, so each pattern
+// is searched for at run time; a fix is installed only if its pattern matches exactly once.
+// ---------------------------------------------------------------------------------------
+
+// Breast: call exe+4061 ; movss xmm3,[rbx+60] ; movaps xmm1,xmm6 ; movaps xmm9,xmm10
+static const uint8_t kPatBreast[] = {
     0xE8, 0x42, 0x02, 0x76, 0xFF,
     0xF3, 0x0F, 0x10, 0x5B, 0x60,
     0x0F, 0x28, 0xCE,
     0x45, 0x0F, 0x28, 0xCA
 };
-static const size_t kHookOffset = 5;   // the movss instruction inside the pattern
+static const size_t kBreastHookOffset = 5;   // the movss instruction inside the pattern
 static const uint8_t kOrigMovss[5] = { 0xF3, 0x0F, 0x10, 0x5B, 0x60 };
 
+// Jitter: exe+1005B38  mov [rsp+20],r8 ; movaps xmm2,xmm7 ; call <motion input> ; test al,al ; jne +21
+static const uint8_t kPatJitter[] = {
+    0x4C, 0x89, 0x44, 0x24, 0x20,
+    0x0F, 0x28, 0xD7,
+    0xE8, 0xC7, 0xED, 0x00, 0xFF,
+    0x84, 0xC0,
+    0x75, 0x21,
+    0x44, 0x0F, 0xB6, 0x8D, 0x48, 0x02, 0x00, 0x00
+};
+static const size_t kJitterHookOffset = 0;
+static const uintptr_t kJitterRva = 0x1005B38;      // used only to locate nearby game data
+static const uintptr_t kJitterRoundConstRva = 0x13BE2A8;
+
+// Wind: exe+FFF6D0  function that copies one wind vector into every cloth object
+static const uint8_t kPatWind[] = {
+    0x4C, 0x8B, 0xC9, 0x45, 0x33, 0xD2, 0x41, 0x8B, 0xCA, 0x4C, 0x8B, 0xDA,
+    0x41, 0x39, 0x49, 0x1C, 0x76, 0x39,
+    0x0F, 0x1F, 0x40, 0x00,
+    0x66, 0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x49, 0x8B, 0x41, 0x40
+};
+static const size_t kWindHookOffset = 0;
+static const uintptr_t kWindRva = 0xFFF6D0;
+static const uintptr_t kFrameTimeRva = 0x19E60DC;   // the game's global frame time (seconds)
+
+// ---------------------------------------------------------------------------------------
+// Machine code for the two cloth fixes (assembled offline; position independent).
+// ---------------------------------------------------------------------------------------
+
+// Jitter cave (0xE0 bytes of code+data, followed by a zeroed 0x800-byte table in the same
+// allocation). Fix-ups: rel32 at 0x8F -> hook+0x32, rel32 at 0xC7 -> hook+5, float at 0xD0.
+static const uint8_t kJitterCave[0xE0] = {
+    0x4C, 0x89, 0x44, 0x24, 0x20, 0x50, 0x41, 0x52, 0x41, 0x53, 0x4C, 0x8D,
+    0x15, 0xCF, 0x00, 0x00, 0x00, 0x41, 0xBB, 0x80, 0x00, 0x00, 0x00, 0x49,
+    0x39, 0x1A, 0x74, 0x34, 0x49, 0x83, 0xC2, 0x10, 0x41, 0xFF, 0xCB, 0x75,
+    0xF2, 0x4C, 0x8D, 0x15, 0xB4, 0x00, 0x00, 0x00, 0x41, 0xBB, 0x80, 0x00,
+    0x00, 0x00, 0x31, 0xC0, 0xF0, 0x49, 0x0F, 0xB1, 0x1A, 0x74, 0x15, 0x49,
+    0x39, 0x1A, 0x74, 0x10, 0x49, 0x83, 0xC2, 0x10, 0x41, 0xFF, 0xCB, 0x75,
+    0xE9, 0x4C, 0x8D, 0x15, 0x90, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x10, 0x83,
+    0x90, 0x01, 0x00, 0x00, 0xF3, 0x0F, 0x58, 0xC7, 0xF3, 0x0F, 0x10, 0x8B,
+    0x80, 0x01, 0x00, 0x00, 0xF3, 0x0F, 0x59, 0xC8, 0xF3, 0x0F, 0x58, 0x0D,
+    0x60, 0x00, 0x00, 0x00, 0x0F, 0x2F, 0x0D, 0x5D, 0x00, 0x00, 0x00, 0x73,
+    0x1A, 0xF3, 0x41, 0x0F, 0x10, 0x42, 0x08, 0xF3, 0x0F, 0x58, 0xC7, 0xF3,
+    0x41, 0x0F, 0x11, 0x42, 0x08, 0x41, 0x5B, 0x41, 0x5A, 0x58, 0xE9, 0x00,
+    0x00, 0x00, 0x00, 0xF3, 0x41, 0x0F, 0x10, 0x42, 0x08, 0xF3, 0x0F, 0x10,
+    0x8B, 0x90, 0x01, 0x00, 0x00, 0xF3, 0x0F, 0x5C, 0xC8, 0xF3, 0x0F, 0x11,
+    0x8B, 0x90, 0x01, 0x00, 0x00, 0xF3, 0x0F, 0x58, 0xF8, 0x41, 0xC7, 0x42,
+    0x08, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0F, 0x28, 0xDB, 0xF3, 0x0F, 0x5E,
+    0xDF, 0x41, 0x5B, 0x41, 0x5A, 0x58, 0xE9, 0x00, 0x00, 0x00, 0x00, 0x90,
+    0x0F, 0x1F, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F,
+    0x90, 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00,
+};
+static const size_t kJitterRelSkip = 0x8F, kJitterEndSkip = 0x93;
+static const size_t kJitterRelStep = 0xC7, kJitterEndStep = 0xCB;
+static const size_t kJitterRoundConst = 0xD0;
+
+// Wind cave (0x70 bytes, followed by zeroed scratch space). Fix-ups: imm64 at 9 -> address of
+// the frame-time global, rel32 at 0x54 -> hook+6.
+static const uint8_t kWindCave[0x70] = {
+    0x49, 0x89, 0xC9, 0x45, 0x31, 0xD2, 0x50, 0x48, 0xB8, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x10, 0x00, 0xF3, 0x0F, 0x59,
+    0x05, 0x43, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x5D, 0x05, 0x3F, 0x00, 0x00,
+    0x00, 0x48, 0x8D, 0x05, 0x44, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x11, 0x00,
+    0xF3, 0x0F, 0x11, 0x40, 0x04, 0xF3, 0x0F, 0x11, 0x40, 0x08, 0xC7, 0x40,
+    0x0C, 0x00, 0x00, 0x80, 0x3F, 0x0F, 0x10, 0x0A, 0x0F, 0x10, 0x10, 0x0F,
+    0x59, 0xCA, 0x0F, 0x29, 0x48, 0x10, 0x48, 0x8D, 0x50, 0x10, 0x58, 0xE9,
+    0x00, 0x00, 0x00, 0x00, 0x90, 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0xF0, 0x41, 0x00, 0x00, 0x80, 0x3F, 0x90, 0x0F, 0x1F, 0x80,
+    0x00, 0x00, 0x00, 0x00,
+};
+static const size_t kWindImm64 = 0x09;
+static const size_t kWindRelRet = 0x54, kWindEndRet = 0x58;
+
+// ---------------------------------------------------------------------------------------
+
 // Scans one readable range. Kept free of C++ objects so __try is allowed.
-static int ScanRange(const uint8_t* start, size_t len, const uint8_t** hits, int maxHits, int count) {
+static int ScanRange(const uint8_t* start, size_t len, const uint8_t* pat, size_t patLen,
+                     const uint8_t** hits, int maxHits, int count) {
     __try {
-        if (len < sizeof(kPattern)) return count;
-        const uint8_t* end = start + len - sizeof(kPattern);
+        if (len < patLen) return count;
+        const uint8_t* end = start + len - patLen;
         for (const uint8_t* p = start; p <= end; ++p) {
-            if (p[0] == kPattern[0] && memcmp(p, kPattern, sizeof(kPattern)) == 0) {
+            if (p[0] == pat[0] && memcmp(p, pat, patLen) == 0) {
                 if (count < maxHits) hits[count] = p;
                 ++count;
             }
@@ -61,7 +156,8 @@ static int ScanRange(const uint8_t* start, size_t len, const uint8_t** hits, int
     return count;
 }
 
-static int FindAll(const uint8_t* base, size_t size, const uint8_t** hits, int maxHits) {
+static int FindAll(const uint8_t* base, size_t size, const uint8_t* pat, size_t patLen,
+                   const uint8_t** hits, int maxHits) {
     int count = 0;
     const uint8_t* addr = base;
     const uint8_t* end = base + size;
@@ -78,12 +174,22 @@ static int FindAll(const uint8_t* base, size_t size, const uint8_t** hits, int m
         if (readable) {
             const uint8_t* s = rb < base ? base : rb;
             const uint8_t* e = re > end ? end : re;
-            if (e > s) count = ScanRange(s, (size_t)(e - s), hits, maxHits, count);
+            if (e > s) count = ScanRange(s, (size_t)(e - s), pat, patLen, hits, maxHits, count);
         }
         if (re <= addr) break;
         addr = re;
     }
     return count;
+}
+
+// Reads a float from game memory without crashing if it is not readable yet.
+static bool SafeReadFloat(const void* p, float* out) {
+    __try {
+        *out = *(const volatile float*)p;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 // Allocates executable memory within +/- ~1.8 GB of 'target' so a 5-byte jmp can reach it.
@@ -104,14 +210,38 @@ static uint8_t* AllocNear(const uint8_t* target, size_t size) {
     return nullptr;
 }
 
-static bool Install(uint8_t* hook, float maxVal) {
+static void PutRel32(uint8_t* cave, size_t relOff, size_t endOff, const uint8_t* target) {
+    int32_t rel = (int32_t)((intptr_t)target - (intptr_t)(cave + endOff));
+    memcpy(cave + relOff, &rel, 4);
+}
+
+// Writes jmp rel32 (plus nops up to 'len') at 'hook'.
+static bool PatchJump(uint8_t* hook, const uint8_t* cave, size_t len) {
+    uint8_t patch[8];
+    memset(patch, 0x90, sizeof(patch));
+    patch[0] = 0xE9;
+    int32_t fwd = (int32_t)((intptr_t)cave - (intptr_t)(hook + 5));
+    memcpy(patch + 1, &fwd, 4);
+    DWORD oldProt = 0;
+    if (!VirtualProtect(hook, len, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        Log("VirtualProtect failed (error %lu); aborting.", GetLastError());
+        return false;
+    }
+    memcpy(hook, patch, len);
+    DWORD tmp = 0;
+    VirtualProtect(hook, len, oldProt, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), hook, len);
+    return true;
+}
+
+static bool InstallBreast(uint8_t* hook, float maxVal) {
     if (memcmp(hook, kOrigMovss, sizeof(kOrigMovss)) != 0) {
-        Log("Hook site does not contain the expected instruction; aborting.");
+        Log("Breast: hook site does not contain the expected instruction; skipped.");
         return false;
     }
     uint8_t* cave = AllocNear(hook, 0x1000);
     if (!cave) {
-        Log("Could not allocate memory near the hook; aborting.");
+        Log("Breast: could not allocate memory near the hook; skipped.");
         return false;
     }
 
@@ -134,24 +264,64 @@ static bool Install(uint8_t* hook, float maxVal) {
     memcpy(cave, code, sizeof(code));
     FlushInstructionCache(GetCurrentProcess(), cave, sizeof(code));
 
-    // jmp hook -> cave
-    uint8_t jmp[5];
-    jmp[0] = 0xE9;
-    int32_t fwd = (int32_t)((intptr_t)cave - (intptr_t)(hook + 5));
-    memcpy(jmp + 1, &fwd, 4);
-
-    DWORD oldProt = 0;
-    if (!VirtualProtect(hook, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        Log("VirtualProtect failed (error %lu); aborting.", GetLastError());
-        return false;
-    }
-    memcpy(hook, jmp, 5);
-    DWORD tmp = 0;
-    VirtualProtect(hook, 5, oldProt, &tmp);
-    FlushInstructionCache(GetCurrentProcess(), hook, 5);
-    Log("Hook installed. cave=%p cap=%g", (void*)cave, (double)maxVal);
+    if (!PatchJump(hook, cave, 5)) return false;
+    Log("Breast fix installed. cave=%p cap=%g", (void*)cave, (double)maxVal);
     return true;
 }
+
+static bool InstallJitter(uint8_t* hook) {
+    // The rounding constant used by the game's own step-count calculation.
+    const uint8_t* constAddr = hook - kJitterRva + kJitterRoundConstRva;
+    float roundConst = 0.0f;
+    if (!SafeReadFloat(constAddr, &roundConst) || !(roundConst >= -1.0f && roundConst <= 1.0f)) {
+        Log("Jitter: unexpected step rounding constant; skipped.");
+        return false;
+    }
+    uint8_t* cave = AllocNear(hook, 0x1000);
+    if (!cave) {
+        Log("Jitter: could not allocate memory near the hook; skipped.");
+        return false;
+    }
+    memcpy(cave, kJitterCave, sizeof(kJitterCave));
+    memcpy(cave + kJitterRoundConst, &roundConst, 4);
+    PutRel32(cave, kJitterRelSkip, kJitterEndSkip, hook + 0x32);
+    PutRel32(cave, kJitterRelStep, kJitterEndStep, hook + 5);
+    FlushInstructionCache(GetCurrentProcess(), cave, sizeof(kJitterCave));
+    if (!PatchJump(hook, cave, 5)) return false;
+    Log("Cloth jitter fix installed. cave=%p", (void*)cave);
+    return true;
+}
+
+static bool InstallWind(uint8_t* hook) {
+    const uint8_t* dtAddr = hook - kWindRva + kFrameTimeRva;
+    float probe = 0.0f;
+    if (!SafeReadFloat(dtAddr, &probe)) {
+        Log("Wind: frame time address not readable; skipped.");
+        return false;
+    }
+    uint8_t* cave = AllocNear(hook, 0x1000);
+    if (!cave) {
+        Log("Wind: could not allocate memory near the hook; skipped.");
+        return false;
+    }
+    memcpy(cave, kWindCave, sizeof(kWindCave));
+    uint64_t imm = (uint64_t)(uintptr_t)dtAddr;
+    memcpy(cave + kWindImm64, &imm, 8);
+    PutRel32(cave, kWindRelRet, kWindEndRet, hook + 6);
+    FlushInstructionCache(GetCurrentProcess(), cave, sizeof(kWindCave));
+    if (!PatchJump(hook, cave, 6)) return false;
+    Log("Cloth wind fix installed. cave=%p", (void*)cave);
+    return true;
+}
+
+struct HookSpec {
+    const char* name;
+    const uint8_t* pat;
+    size_t patLen;
+    size_t hookOffset;
+    bool wanted;
+    bool done;
+};
 
 static DWORD WINAPI Worker(LPVOID) {
     HMODULE exe = GetModuleHandleW(nullptr);
@@ -173,6 +343,16 @@ static DWORD WINAPI Worker(LPVOID) {
     float maxVal = (float)atof(buf);
     if (!(maxVal > 0.0f && maxVal < 100.0f)) maxVal = 0.5f;
 
+    HookSpec specs[3] = {
+        { "Breast", kPatBreast, sizeof(kPatBreast), kBreastHookOffset,
+          GetPrivateProfileIntA("Settings", "FixBreast", 1, g_iniPath) != 0, false },
+        { "Jitter", kPatJitter, sizeof(kPatJitter), kJitterHookOffset,
+          GetPrivateProfileIntA("Settings", "FixClothJitter", 1, g_iniPath) != 0, false },
+        { "Wind", kPatWind, sizeof(kPatWind), kWindHookOffset,
+          GetPrivateProfileIntA("Settings", "FixWind", 1, g_iniPath) != 0, false },
+    };
+    for (int i = 0; i < 3; ++i) if (!specs[i].wanted) { specs[i].done = true; Log("%s fix disabled in the ini.", specs[i].name); }
+
     const uint8_t* base = (const uint8_t*)exe;
     const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
     const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
@@ -182,20 +362,32 @@ static DWORD WINAPI Worker(LPVOID) {
     // The game's code is encrypted on disk and only readable after its DRM wrapper
     // has run, so keep retrying for a while.
     for (int attempt = 0; attempt < 600; ++attempt) {
-        const uint8_t* hits[4] = {};
-        int n = FindAll(base, imageSize, hits, 4);
-        if (n == 1) {
-            Log("Pattern found at exe+0x%llX (attempt %d).", (unsigned long long)(hits[0] - base), attempt + 1);
-            Install((uint8_t*)(hits[0] + kHookOffset), maxVal);
-            return 0;
+        bool allDone = true;
+        for (int i = 0; i < 3; ++i) {
+            HookSpec& s = specs[i];
+            if (s.done) continue;
+            const uint8_t* hits[4] = {};
+            int n = FindAll(base, imageSize, s.pat, s.patLen, hits, 4);
+            if (n == 1) {
+                uint8_t* hook = (uint8_t*)(hits[0] + s.hookOffset);
+                Log("%s pattern found at exe+0x%llX (attempt %d).", s.name,
+                    (unsigned long long)(hook - base), attempt + 1);
+                if (i == 0) InstallBreast(hook, maxVal);
+                else if (i == 1) InstallJitter(hook);
+                else InstallWind(hook);
+                s.done = true;
+            } else if (n > 1) {
+                Log("%s: found %d matches, expected exactly 1; skipped.", s.name, n);
+                s.done = true;
+            } else {
+                allDone = false;
+            }
         }
-        if (n > 1) {
-            Log("Found %d matches, expected exactly 1; aborting without changes.", n);
-            return 0;
-        }
+        if (allDone) return 0;
         Sleep(1000);
     }
-    Log("Gave up after 10 minutes: pattern not found. The game version may differ.");
+    for (int i = 0; i < 3; ++i)
+        if (!specs[i].done) Log("Gave up after 10 minutes: %s pattern not found. The game version may differ.", specs[i].name);
     return 0;
 }
 

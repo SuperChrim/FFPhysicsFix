@@ -1,0 +1,33 @@
+FFPhysicsFix - build and install
+================================
+
+WHAT IT FIXES (each part can be switched off in FFPhysicsFix.ini)
+- Breast physics speed depending on frame rate.
+- Jitter of hair, skirt and bow at high frame rates.
+- Wind on hair, skirt and bow being much too strong at high frame rates (30 fps = original).
+The log (FFPhysicsFix.log) should say "installed" for each fix that is switched on.
+Not covered: the cloth still steps at its own fixed 60 per second, so at 60 fps and above it
+moves about twice as fast as it did at 30 fps. Skirt-through-arm clipping is also not changed.
+
+BUILD (GitHub, no installs needed)
+1. Make a free account at github.com and create a new repository (private is fine).
+2. On the repository page choose  Add file > Upload files  and upload
+   FFPhysicsFix.cpp and FFPhysicsFix.ini (drag them in, then Commit).
+3. Choose  Add file > Create new file.  In the name box type exactly:
+       .github/workflows/build.yml
+   (typing the slashes creates the folders). Paste in the contents of build.yml
+   from this package and Commit.
+4. Open the Actions tab. A run called "Build FFPhysicsFix" should be going (if not,
+   open it from the left list and press "Run workflow"). Wait for the green tick.
+5. Click the finished run, scroll to Artifacts, and download FFPhysicsFix.
+   Unzip it: you get FFPhysicsFix.asi and FFPhysicsFix.ini.
+
+INSTALL
+1. Download the x64 build of "Ultimate ASI Loader" (github.com/ThirteenAG/Ultimate-ASI-Loader,
+   Releases page). Rename its DLL to dinput8.dll (if that doesn't work, try version.dll
+   or winmm.dll) and put it in the game folder, next to FATAL_FRAME_MOBW.exe.
+2. Put FFPhysicsFix.asi and FFPhysicsFix.ini in the same folder.
+3. Start the game. After it has been running a bit, FFPhysicsFix.log appears next to the
+   .asi. "Hook installed" in that log means it worked.
+
+UNINSTALL: delete the .asi (and the loader DLL if you don't use it for anything else).
