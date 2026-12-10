@@ -19,8 +19,3 @@ To install, simply extract the files from the zip folder and place them next to 
 
 The patch also works in Fatal Frame: Mask of the Lunar Eclipse on PC.
 It only fixes the breast physics as the normal vanilla game already handles the cloth and hair fine.
-</pre>
-
-Summary: Free to use, commercial use prohibited, editing allowed.  
-
-If anyone can translate, feel free to send a pull request.
