@@ -6,6 +6,8 @@ FFPhysicsFix
   <img src="https://imgur.com/a/PZKK1Yc" height="400">
 </p>
 
+This patch replaces ZUN's character portrait art with that of Dairi's, which are in the alphes style. This patch is currently being developed by SuperChrim.
+**Example:**
 <p align="center">
   <b>ZUN Art -> Dairi Art</b><br>
   <img src="http://en.touhouwiki.net/images/e/e7/Th06Reimu.png" height="400"><img src="http://i.imgur.com/m62xDMO.png" height="400">
