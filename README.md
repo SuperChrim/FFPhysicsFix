@@ -2,9 +2,9 @@ FFPhysicsFix
 ================================
 
 <p align="center">
-  <b></b><br>
-  <img src="https://i.imgur.com/a/PZKK1Yc">
+  <img src="./assets/FFPhysicsFix.gif" width="500"/>
 </p>
+
 
 Fatal Frame: Maiden of Black Water on PC has a bug where the physics on a character such as
 breasts, cloth, hair, and wind will move faster depending on frame rate.
