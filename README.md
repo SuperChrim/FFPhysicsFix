@@ -2,7 +2,7 @@ FFPhysicsFix
 ================================
 
 <p align="center">
-  <img src="./assets/FFPhysicsFix.gif" width="900"/>
+  <img src="./assets/FFPhysicsFix.gif" width="960"/>
 </p>
 
 
