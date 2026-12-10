@@ -16,6 +16,11 @@
 //    frame time shrinks. The fix scales it by frame time * 30 (so 30 fps = original strength,
 //    never more than that).
 //
+// 4. Breast "spawn kick". When a character first appears (or snaps to a new place), the
+//    breast code compares this frame's movement with the previous frame's stale value and
+//    pushes the breasts by the difference, capped at a fixed 2.5 at every frame rate. The
+//    fix scales that cap by frame time * 30 (never more than 1), times BreastSpawnCap.
+//
 // Load it with an ASI loader (e.g. Ultimate ASI Loader). Writes FFPhysicsFix.log next
 // to the .asi. Optional FFPhysicsFix.ini:
 //   [Settings]
@@ -24,6 +29,8 @@
 //   FixBreast=1
 //   FixClothJitter=1
 //   FixWind=1
+//   FixBreastSpawn=1
+//   BreastSpawnCap=1.3
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -88,6 +95,20 @@ static const uint8_t kPatWind[] = {
 static const size_t kWindHookOffset = 0;
 static const uintptr_t kWindRva = 0xFFF6D0;
 static const uintptr_t kFrameTimeRva = 0x19E60DC;   // the game's global frame time (seconds)
+
+// Breast spawn kick: exe+8A3BAE  comiss xmm0,xmm3 ; ja +3 ; movaps xmm3,xmm0 ;
+//   comiss xmm4,[13BE298]  <- hook (7 bytes) ; movss xmm12,[13BCC74]
+static const uint8_t kPatSpawn[] = {
+    0x0F, 0x2F, 0xC3, 0x77, 0x03, 0x0F, 0x28, 0xD8,
+    0x0F, 0x2F, 0x25, 0xE3, 0xA6, 0xB1, 0x00,
+    0xF3, 0x44, 0x0F, 0x10, 0x25, 0xB6, 0x90, 0xB1, 0x00
+};
+static const size_t kSpawnHookOffset = 8;
+static const uint8_t kOrigComiss[7] = { 0x0F, 0x2F, 0x25, 0xE3, 0xA6, 0xB1, 0x00 };
+static const uintptr_t kSpawnRva = 0x8A3BAE;
+static const uintptr_t kThirtiethRva = 0x13BCC70;   // 1/30
+static const uintptr_t kOneRva = 0x13BCC74;         // 1.0
+static const uintptr_t kKickThresholdRva = 0x13BE298;
 
 // ---------------------------------------------------------------------------------------
 // Machine code for the two cloth fixes (assembled offline; position independent).
@@ -314,6 +335,64 @@ static bool InstallWind(uint8_t* hook) {
     return true;
 }
 
+static bool InstallSpawn(uint8_t* hook, float cap) {
+    if (memcmp(hook, kOrigComiss, sizeof(kOrigComiss)) != 0) {
+        Log("BreastSpawn: hook site does not contain the expected instruction; skipped.");
+        return false;
+    }
+    const uint8_t* mod = hook - kSpawnRva;
+    float vDt = 0.0f, vThirtieth = 0.0f, vOne = 0.0f;
+    if (!SafeReadFloat(mod + kFrameTimeRva, &vDt) ||
+        !SafeReadFloat(mod + kThirtiethRva, &vThirtieth) ||
+        !SafeReadFloat(mod + kOneRva, &vOne) ||
+        !(vThirtieth > 0.0332f && vThirtieth < 0.0335f) || !(vOne > 0.999f && vOne < 1.001f)) {
+        Log("BreastSpawn: unexpected game constants; skipped.");
+        return false;
+    }
+    uint8_t* cave = AllocNear(hook, 0x1000);
+    if (!cave) {
+        Log("BreastSpawn: could not allocate memory near the hook; skipped.");
+        return false;
+    }
+    uint8_t code[64];
+    memset(code, 0xCC, sizeof(code));
+    size_t o = 0;
+    auto rip = [&](const uint8_t* pre, size_t preLen, const uint8_t* target, size_t tail) {
+        memcpy(code + o, pre, preLen);
+        o += preLen;
+        int32_t rel = (int32_t)((intptr_t)target - (intptr_t)(cave + o + 4 + tail));
+        memcpy(code + o, &rel, 4);
+        o += 4;
+    };
+    const size_t capOff = 48;
+    // movss xmm0,[frame time] ; divss xmm0,[1/30] ; minss xmm0,[1.0] ; mulss xmm0,[cap]
+    const uint8_t a0[] = { 0xF3, 0x0F, 0x10, 0x05 };
+    const uint8_t a1[] = { 0xF3, 0x0F, 0x5E, 0x05 };
+    const uint8_t a2[] = { 0xF3, 0x0F, 0x5D, 0x05 };
+    const uint8_t a3[] = { 0xF3, 0x0F, 0x59, 0x05 };
+    rip(a0, 4, mod + kFrameTimeRva, 0);
+    rip(a1, 4, mod + kThirtiethRva, 0);
+    rip(a2, 4, mod + kOneRva, 0);
+    rip(a3, 4, cave + capOff, 0);
+    // minss xmm3,xmm0
+    const uint8_t m0[] = { 0xF3, 0x0F, 0x5D, 0xD8 };
+    memcpy(code + o, m0, 4); o += 4;
+    // comiss xmm4,[13BE298]  (the instruction we replaced)
+    const uint8_t c0[] = { 0x0F, 0x2F, 0x25 };
+    rip(c0, 3, mod + kKickThresholdRva, 0);
+    // jmp hook+7
+    code[o] = 0xE9; o += 1;
+    int32_t back = (int32_t)((intptr_t)(hook + 7) - (intptr_t)(cave + o + 4));
+    memcpy(code + o, &back, 4); o += 4;
+    if (o > capOff) { Log("BreastSpawn: internal size error; skipped."); return false; }
+    memcpy(code + capOff, &cap, 4);
+    memcpy(cave, code, sizeof(code));
+    FlushInstructionCache(GetCurrentProcess(), cave, sizeof(code));
+    if (!PatchJump(hook, cave, 7)) return false;
+    Log("Breast spawn-kick fix installed. cave=%p cap=%g", (void*)cave, (double)cap);
+    return true;
+}
+
 struct HookSpec {
     const char* name;
     const uint8_t* pat;
@@ -343,15 +422,21 @@ static DWORD WINAPI Worker(LPVOID) {
     float maxVal = (float)atof(buf);
     if (!(maxVal > 0.0f && maxVal < 100.0f)) maxVal = 0.5f;
 
-    HookSpec specs[3] = {
+    GetPrivateProfileStringA("Settings", "BreastSpawnCap", "1.3", buf, sizeof(buf), g_iniPath);
+    float spawnCap = (float)atof(buf);
+    if (!(spawnCap > 0.0f && spawnCap <= 2.5f)) spawnCap = 1.3f;
+
+    HookSpec specs[4] = {
         { "Breast", kPatBreast, sizeof(kPatBreast), kBreastHookOffset,
           GetPrivateProfileIntA("Settings", "FixBreast", 1, g_iniPath) != 0, false },
         { "Jitter", kPatJitter, sizeof(kPatJitter), kJitterHookOffset,
           GetPrivateProfileIntA("Settings", "FixClothJitter", 1, g_iniPath) != 0, false },
         { "Wind", kPatWind, sizeof(kPatWind), kWindHookOffset,
           GetPrivateProfileIntA("Settings", "FixWind", 1, g_iniPath) != 0, false },
+        { "BreastSpawn", kPatSpawn, sizeof(kPatSpawn), kSpawnHookOffset,
+          GetPrivateProfileIntA("Settings", "FixBreastSpawn", 1, g_iniPath) != 0, false },
     };
-    for (int i = 0; i < 3; ++i) if (!specs[i].wanted) { specs[i].done = true; Log("%s fix disabled in the ini.", specs[i].name); }
+    for (int i = 0; i < 4; ++i) if (!specs[i].wanted) { specs[i].done = true; Log("%s fix disabled in the ini.", specs[i].name); }
 
     const uint8_t* base = (const uint8_t*)exe;
     const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
@@ -363,7 +448,7 @@ static DWORD WINAPI Worker(LPVOID) {
     // has run, so keep retrying for a while.
     for (int attempt = 0; attempt < 600; ++attempt) {
         bool allDone = true;
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             HookSpec& s = specs[i];
             if (s.done) continue;
             const uint8_t* hits[4] = {};
@@ -374,7 +459,8 @@ static DWORD WINAPI Worker(LPVOID) {
                     (unsigned long long)(hook - base), attempt + 1);
                 if (i == 0) InstallBreast(hook, maxVal);
                 else if (i == 1) InstallJitter(hook);
-                else InstallWind(hook);
+                else if (i == 2) InstallWind(hook);
+                else InstallSpawn(hook, spawnCap);
                 s.done = true;
             } else if (n > 1) {
                 Log("%s: found %d matches, expected exactly 1; skipped.", s.name, n);
@@ -386,7 +472,7 @@ static DWORD WINAPI Worker(LPVOID) {
         if (allDone) return 0;
         Sleep(1000);
     }
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
         if (!specs[i].done) Log("Gave up after 10 minutes: %s pattern not found. The game version may differ.", specs[i].name);
     return 0;
 }

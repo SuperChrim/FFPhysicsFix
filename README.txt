@@ -5,9 +5,13 @@ WHAT IT FIXES (each part can be switched off in FFPhysicsFix.ini)
 - Breast physics speed depending on frame rate.
 - Jitter of hair, skirt and bow at high frame rates.
 - Wind on hair, skirt and bow being much too strong at high frame rates (30 fps = original).
+- The big breast bounce when a character first appears or snaps to a new place (much worse at
+  240 fps). Strength is set by BreastSpawnCap in the ini (default 1.3; original game = 2.5).
 The log (FFPhysicsFix.log) should say "installed" for each fix that is switched on.
 Not covered: the cloth still steps at its own fixed 60 per second, so at 60 fps and above it
 moves about twice as fast as it did at 30 fps. Skirt-through-arm clipping is also not changed.
+The small hair / skirt kick at spawn or snap is also left alone: capping it also changed normal
+cloth movement, so it was judged not worth it.
 
 BUILD (GitHub, no installs needed)
 1. Make a free account at github.com and create a new repository (private is fine).
