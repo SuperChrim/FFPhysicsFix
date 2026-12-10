@@ -68,6 +68,10 @@ static const uint8_t kPatBreast[] = {
     0x0F, 0x28, 0xCE,
     0x45, 0x0F, 0x28, 0xCA
 };
+// Same code in Mask of the Lunar Eclipse, but the call target differs: wildcard those 4 bytes.
+static const uint8_t kMaskBreastMol[sizeof(kPatBreast)] = {
+    1, 0, 0, 0, 0,  1, 1, 1, 1, 1,  1, 1, 1,  1, 1, 1, 1
+};
 static const size_t kBreastHookOffset = 5;   // the movss instruction inside the pattern
 static const uint8_t kOrigMovss[5] = { 0xF3, 0x0F, 0x10, 0x5B, 0x60 };
 
@@ -182,12 +186,20 @@ static const size_t kWindRelRet = 0x54, kWindEndRet = 0x58;
 
 // Scans one readable range. Kept free of C++ objects so __try is allowed.
 static int ScanRange(const uint8_t* start, size_t len, const uint8_t* pat, size_t patLen,
-                     const uint8_t** hits, int maxHits, int count) {
+                     const uint8_t* mask, const uint8_t** hits, int maxHits, int count) {
     __try {
         if (len < patLen) return count;
         const uint8_t* end = start + len - patLen;
         for (const uint8_t* p = start; p <= end; ++p) {
-            if (p[0] == pat[0] && memcmp(p, pat, patLen) == 0) {
+            bool ok = true;
+            if (mask == nullptr) {
+                ok = (p[0] == pat[0]) && memcmp(p, pat, patLen) == 0;
+            } else {
+                for (size_t k = 0; k < patLen; ++k) {
+                    if (mask[k] && p[k] != pat[k]) { ok = false; break; }
+                }
+            }
+            if (ok) {
                 if (count < maxHits) hits[count] = p;
                 ++count;
             }
@@ -198,7 +210,7 @@ static int ScanRange(const uint8_t* start, size_t len, const uint8_t* pat, size_
 }
 
 static int FindAll(const uint8_t* base, size_t size, const uint8_t* pat, size_t patLen,
-                   const uint8_t** hits, int maxHits) {
+                   const uint8_t* mask, const uint8_t** hits, int maxHits) {
     int count = 0;
     const uint8_t* addr = base;
     const uint8_t* end = base + size;
@@ -215,7 +227,7 @@ static int FindAll(const uint8_t* base, size_t size, const uint8_t* pat, size_t 
         if (readable) {
             const uint8_t* s = rb < base ? base : rb;
             const uint8_t* e = re > end ? end : re;
-            if (e > s) count = ScanRange(s, (size_t)(e - s), pat, patLen, hits, maxHits, count);
+            if (e > s) count = ScanRange(s, (size_t)(e - s), pat, patLen, mask, hits, maxHits, count);
         }
         if (re <= addr) break;
         addr = re;
@@ -423,6 +435,7 @@ struct HookSpec {
     size_t hookOffset;
     bool wanted;
     bool done;
+    const uint8_t* mask;
 };
 
 static DWORD WINAPI Worker(LPVOID) {
@@ -431,10 +444,13 @@ static DWORD WINAPI Worker(LPVOID) {
     GetModuleFileNameW(exe, path, MAX_PATH);
     const wchar_t* fn = wcsrchr(path, L'\\');
     fn = fn ? fn + 1 : path;
-    if (_wcsicmp(fn, L"FATAL_FRAME_MOBW.exe") != 0) {
-        Log("Loaded into %ls, not the game; doing nothing.", fn);
+    const bool isMol = _wcsicmp(fn, L"FATAL_FRAME_MOL.exe") == 0;
+    if (!isMol && _wcsicmp(fn, L"FATAL_FRAME_MOBW.exe") != 0) {
+        Log("Loaded into %ls, not a supported game; doing nothing.", fn);
         return 0;
     }
+    if (isMol) Log("Running in Fatal Frame: Mask of the Lunar Eclipse (only the breast fix is on by default).");
+    const int otherDefault = isMol ? 0 : 1;
 
     if (GetPrivateProfileIntA("Settings", "Enabled", 1, g_iniPath) == 0) {
         Log("Disabled in the ini; doing nothing.");
@@ -451,13 +467,14 @@ static DWORD WINAPI Worker(LPVOID) {
 
     HookSpec specs[4] = {
         { "Breast", kPatBreast, sizeof(kPatBreast), kBreastHookOffset,
-          GetPrivateProfileIntA("Settings", "FixBreast", 1, g_iniPath) != 0, false },
+          GetPrivateProfileIntA("Settings", "FixBreast", 1, g_iniPath) != 0, false,
+          isMol ? kMaskBreastMol : nullptr },
         { "Jitter", kPatJitter, sizeof(kPatJitter), kJitterHookOffset,
-          GetPrivateProfileIntA("Settings", "FixClothJitter", 1, g_iniPath) != 0, false },
+          GetPrivateProfileIntA("Settings", "FixClothJitter", otherDefault, g_iniPath) != 0, false, nullptr },
         { "Wind", kPatWind, sizeof(kPatWind), kWindHookOffset,
-          GetPrivateProfileIntA("Settings", "FixWind", 1, g_iniPath) != 0, false },
+          GetPrivateProfileIntA("Settings", "FixWind", otherDefault, g_iniPath) != 0, false, nullptr },
         { "BreastSpawn", kPatSpawn, sizeof(kPatSpawn), kSpawnHookOffset,
-          GetPrivateProfileIntA("Settings", "FixBreastSpawn", 1, g_iniPath) != 0, false },
+          GetPrivateProfileIntA("Settings", "FixBreastSpawn", otherDefault, g_iniPath) != 0, false, nullptr },
     };
     for (int i = 0; i < 4; ++i) if (!specs[i].wanted) { specs[i].done = true; Log("%s fix disabled in the ini.", specs[i].name); }
 
@@ -475,7 +492,7 @@ static DWORD WINAPI Worker(LPVOID) {
             HookSpec& s = specs[i];
             if (s.done) continue;
             const uint8_t* hits[4] = {};
-            int n = FindAll(base, imageSize, s.pat, s.patLen, hits, 4);
+            int n = FindAll(base, imageSize, s.pat, s.patLen, s.mask, hits, 4);
             if (n == 1) {
                 uint8_t* hook = (uint8_t*)(hits[0] + s.hookOffset);
                 Log("%s pattern found at exe+0x%llX (attempt %d).", s.name,

@@ -37,3 +37,11 @@ INSTALL
    .asi. "Hook installed" in that log means it worked.
 
 UNINSTALL: delete the .asi (and the loader DLL if you don't use it for anything else).
+
+
+FATAL FRAME: MASK OF THE LUNAR ECLIPSE (FATAL_FRAME_MOL.exe)
+The same FFPhysicsFix.asi also works in this game. Build it the same way, then in the Mask game
+folder put FFPhysicsFix.asi plus FFPhysicsFix_MOL.ini renamed to FFPhysicsFix.ini (and the ASI loader).
+Only the breast speed fix is on there. The log (FFPhysicsFix.log) should say
+"Running in Fatal Frame: Mask of the Lunar Eclipse" and "Breast fix installed".
+The cloth, wind and spawn-kick fixes are off by default in that game (not checked there).
