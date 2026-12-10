@@ -3,7 +3,7 @@ FFPhysicsFix
 
 <p align="center">
   <b></b><br>
-  <img src="https://imgur.com/a/PZKK1Yc" height="400">
+  <img src="https://i.imgur.com/a/PZKK1Yc">
 </p>
 
 Fatal Frame: Maiden of Black Water on PC has a bug where the physics on a character such as
