@@ -6,6 +6,11 @@ FFPhysicsFix
   <img src="https://imgur.com/a/PZKK1Yc" height="400">
 </p>
 
+<p align="center">
+  <b>ZUN Art -> Dairi Art</b><br>
+  <img src="http://en.touhouwiki.net/images/e/e7/Th06Reimu.png" height="400"><img src="http://i.imgur.com/m62xDMO.png" height="400">
+</p>
+
 Fatal Frame: Maiden of Black Water on PC has a bug where the physics on a character such as
 breasts, cloth, hair, and wind will move faster depending on frame rate.
 The original game on Wii U was made to only run at 30fps, thus hair and jiggle moves twice as fast
