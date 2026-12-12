@@ -21,6 +21,15 @@
 //    pushes the breasts by the difference, capped at a fixed 2.5 at every frame rate. The
 //    fix scales that cap by frame time * 30 (never more than 1), times BreastSpawnCap.
 //
+// 5. Subtitle timing (Mask of the Lunar Eclipse only). The script timer that runs tapes and
+//    subtitles adds (int)(frame time x 6000) every frame and throws the fraction away, so at
+//    high frame rates it falls behind real time (about 4% at 240 fps) and the subtitles lag
+//    behind the voice. The fix carries the fraction over to the next frame.
+//
+// 6. Breast decay (BreastDecayScale, both games, optional). Not a frame-rate fix: the game's
+//    decay (3.0) is already multiplied by the time step. This only lets players change how fast
+//    the movement dies down: 1.0 = original game, lower = bouncier, higher = settles faster.
+//
 // Load it with an ASI loader (e.g. Ultimate ASI Loader). Writes FFPhysicsFix.log next
 // to the .asi. Optional FFPhysicsFix.ini:
 //   [Settings]
@@ -31,6 +40,8 @@
 //   FixWind=1
 //   FixBreastSpawn=1
 //   BreastSpawnCap=1.3
+//   FixSubtitleTiming=1   ; Mask of the Lunar Eclipse only
+//   BreastDecayScale=1.0  ; 1.0 = original game (0.1 to 4)
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -113,6 +124,64 @@ static const uintptr_t kSpawnRva = 0x8A3BAE;
 static const uintptr_t kThirtiethRva = 0x13BCC70;   // 1/30
 static const uintptr_t kOneRva = 0x13BCC74;         // 1.0
 static const uintptr_t kKickThresholdRva = 0x13BE298;
+
+// Subtitle / script timer (Mask of the Lunar Eclipse, exe+1252A40):
+//   mov eax,[rdi+40] ; xorps xmm0,xmm0 ; movss xmm1,[frame time] ; mulss xmm1,[6000.0] ;
+//   mov r14,[rsp+B8] ; mov r12,[rsp+B0] ;
+//   cvtsi2ss xmm0,rax ; addss xmm1,xmm0 ; cvttss2si rax,xmm1 ; mov [rdi+40],eax  <- hook (17 bytes)
+//   mov al,1
+static const uint8_t kPatSub[] = {
+    0x8B, 0x47, 0x40, 0x0F, 0x57, 0xC0,
+    0xF3, 0x0F, 0x10, 0x0D, 0x00, 0x00, 0x00, 0x00,
+    0xF3, 0x0F, 0x59, 0x0D, 0x00, 0x00, 0x00, 0x00,
+    0x4C, 0x8B, 0xB4, 0x24, 0xB8, 0x00, 0x00, 0x00,
+    0x4C, 0x8B, 0xA4, 0x24, 0xB0, 0x00, 0x00, 0x00,
+    0xF3, 0x48, 0x0F, 0x2A, 0xC0, 0xF3, 0x0F, 0x58, 0xC8, 0xF3, 0x48, 0x0F, 0x2C, 0xC1,
+    0x89, 0x47, 0x40, 0xB0, 0x01
+};
+static const uint8_t kMaskSub[sizeof(kPatSub)] = {
+    1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 0, 0, 0, 0,
+    1, 1, 1, 1, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1
+};
+static const size_t kSubHookOffset = 0x26;
+static const size_t kSubHookLen = 17;
+static const size_t kSubMulDisp = 0x12;   // rel32 of the mulss constant (6000.0), ends at +0x16
+
+// Subtitle cave: carries the fraction of (frame time x 6000) over to the next frame.
+//   push rdx ; addss xmm1,[frac] ; cvttss2si edx,xmm1 ; cvtsi2ss xmm0,edx ; subss xmm1,xmm0 ;
+//   movss [frac],xmm1 ; add eax,edx ; mov [rdi+40],eax ; pop rdx ; jmp hook+17
+static const uint8_t kSubCave[0x34] = {
+    0x52, 0xF3, 0x0F, 0x58, 0x0D, 0x27, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x2C, 0xD1, 0xF3, 0x0F, 0x2A,
+    0xC2, 0xF3, 0x0F, 0x5C, 0xC8, 0xF3, 0x0F, 0x11, 0x0D, 0x13, 0x00, 0x00, 0x00, 0x01, 0xD0, 0x89,
+    0x47, 0x40, 0x5A, 0xE9, 0x00, 0x00, 0x00, 0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+    0x00, 0x00, 0x00, 0x00
+};
+static const size_t kSubRelRet = 0x24, kSubEndRet = 0x28;
+
+// Breast decay (both games: Black Water exe+8A3F2E, Mask exe+C2C189). The time step is loaded
+// and multiplied by the decay [rbx+64] twice (one per axis):
+//   movss xmm2,[rsp+20] ; movaps xmm1,xmm2   <- hook (9 bytes)
+//   mulss xmm1,[rbx+64] ; mulss xmm1,xmm9 ; mulss xmm1,xmm0 ; subss xmm9,xmm1
+// Scaling xmm2 here scales both decay terms; nothing else uses this copy of the time step.
+static const uint8_t kPatDecay[] = {
+    0xF3, 0x0F, 0x10, 0x54, 0x24, 0x20, 0x0F, 0x28, 0xCA,
+    0xF3, 0x0F, 0x59, 0x4B, 0x64, 0xF3, 0x41, 0x0F, 0x59, 0xC9, 0xF3, 0x0F, 0x59, 0xC8,
+    0xF3, 0x44, 0x0F, 0x5C, 0xC9
+};
+static const size_t kDecayHookOffset = 0;
+static const size_t kDecayHookLen = 9;
+// Cave: movss xmm2,[rsp+20] ; mulss xmm2,[scale] ; movaps xmm1,xmm2 ; jmp hook+9 ; scale at 0x20
+static const uint8_t kDecayCave[0x24] = {
+    0xF3, 0x0F, 0x10, 0x54, 0x24, 0x20, 0xF3, 0x0F, 0x59, 0x15, 0x12, 0x00, 0x00, 0x00, 0x0F, 0x28,
+    0xCA, 0xE9, 0x00, 0x00, 0x00, 0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+    0x00, 0x00, 0x80, 0x3F
+};
+static const size_t kDecayRelRet = 0x12, kDecayEndRet = 0x16, kDecayScaleOff = 0x20;
 
 // ---------------------------------------------------------------------------------------
 // Machine code for the two cloth fixes (assembled offline; position independent).
@@ -428,6 +497,64 @@ static bool InstallSpawn(uint8_t* hook, float cap) {
     return true;
 }
 
+static bool InstallSubtitle(uint8_t* hook) {
+    const uint8_t* pat = hook - kSubHookOffset;
+    int32_t rel = 0;
+    memcpy(&rel, pat + kSubMulDisp, 4);
+    float mul = 0.0f;
+    if (!SafeReadFloat(pat + kSubMulDisp + 4 + rel, &mul) || !(mul > 5999.0f && mul < 6001.0f)) {
+        Log("SubtitleTiming: unexpected timer constant; skipped.");
+        return false;
+    }
+    uint8_t* cave = AllocNear(hook, 0x1000);
+    if (!cave) {
+        Log("SubtitleTiming: could not allocate memory near the hook; skipped.");
+        return false;
+    }
+    memcpy(cave, kSubCave, sizeof(kSubCave));
+    PutRel32(cave, kSubRelRet, kSubEndRet, hook + kSubHookLen);
+    FlushInstructionCache(GetCurrentProcess(), cave, sizeof(kSubCave));
+    uint8_t patch[kSubHookLen];
+    memset(patch, 0x90, sizeof(patch));
+    patch[0] = 0xE9;
+    int32_t fwd = (int32_t)((intptr_t)cave - (intptr_t)(hook + 5));
+    memcpy(patch + 1, &fwd, 4);
+    DWORD oldProt = 0;
+    if (!VirtualProtect(hook, kSubHookLen, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        Log("SubtitleTiming: VirtualProtect failed (error %lu); skipped.", GetLastError());
+        return false;
+    }
+    memcpy(hook, patch, kSubHookLen);
+    DWORD tmp = 0;
+    VirtualProtect(hook, kSubHookLen, oldProt, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), hook, kSubHookLen);
+    Log("Subtitle timing fix installed. cave=%p", (void*)cave);
+    return true;
+}
+
+static bool InstallDecay(uint8_t* hook, float scale) {
+    // The second decay read must follow (mulss xmm2,[rbx+64]) or this is not the expected code.
+    bool second = false;
+    for (int k = 0x1C; k < 0x40 && !second; ++k)
+        if (memcmp(hook + k, "\xF3\x0F\x59\x53\x64", 5) == 0) second = true;
+    if (!second) {
+        Log("BreastDecay: second decay read not found where expected; skipped.");
+        return false;
+    }
+    uint8_t* cave = AllocNear(hook, 0x1000);
+    if (!cave) {
+        Log("BreastDecay: could not allocate memory near the hook; skipped.");
+        return false;
+    }
+    memcpy(cave, kDecayCave, sizeof(kDecayCave));
+    memcpy(cave + kDecayScaleOff, &scale, 4);
+    PutRel32(cave, kDecayRelRet, kDecayEndRet, hook + kDecayHookLen);
+    FlushInstructionCache(GetCurrentProcess(), cave, sizeof(kDecayCave));
+    if (!PatchJump(hook, cave, kDecayHookLen)) return false;
+    Log("Breast decay scale installed. cave=%p BreastDecayScale=%g", (void*)cave, (double)scale);
+    return true;
+}
+
 struct HookSpec {
     const char* name;
     const uint8_t* pat;
@@ -449,7 +576,7 @@ static DWORD WINAPI Worker(LPVOID) {
         Log("Loaded into %ls, not a supported game; doing nothing.", fn);
         return 0;
     }
-    if (isMol) Log("Running in Fatal Frame: Mask of the Lunar Eclipse (only the breast fix is on by default).");
+    if (isMol) Log("Running in Fatal Frame: Mask of the Lunar Eclipse (only the breast and subtitle timing fixes are on by default).");
     const int otherDefault = isMol ? 0 : 1;
 
     if (GetPrivateProfileIntA("Settings", "Enabled", 1, g_iniPath) == 0) {
@@ -465,7 +592,16 @@ static DWORD WINAPI Worker(LPVOID) {
     float spawnCap = (float)atof(buf);
     if (!(spawnCap > 0.0f && spawnCap <= 2.5f)) spawnCap = 1.3f;
 
-    HookSpec specs[4] = {
+    GetPrivateProfileStringA("Settings", "BreastDecayScale", "1.0", buf, sizeof(buf), g_iniPath);
+    float decayScale = (float)atof(buf);
+    if (!(decayScale >= 0.1f && decayScale <= 4.0f)) {
+        Log("BreastDecayScale=%s is outside 0.1..4; using 1.0.", buf);
+        decayScale = 1.0f;
+    }
+    const bool wantDecay = decayScale != 1.0f;
+
+    const int kSpecs = 6;
+    HookSpec specs[kSpecs] = {
         { "Breast", kPatBreast, sizeof(kPatBreast), kBreastHookOffset,
           GetPrivateProfileIntA("Settings", "FixBreast", 1, g_iniPath) != 0, false,
           isMol ? kMaskBreastMol : nullptr },
@@ -475,8 +611,17 @@ static DWORD WINAPI Worker(LPVOID) {
           GetPrivateProfileIntA("Settings", "FixWind", otherDefault, g_iniPath) != 0, false, nullptr },
         { "BreastSpawn", kPatSpawn, sizeof(kPatSpawn), kSpawnHookOffset,
           GetPrivateProfileIntA("Settings", "FixBreastSpawn", otherDefault, g_iniPath) != 0, false, nullptr },
+        { "SubtitleTiming", kPatSub, sizeof(kPatSub), kSubHookOffset,
+          isMol && GetPrivateProfileIntA("Settings", "FixSubtitleTiming", 1, g_iniPath) != 0, false, kMaskSub },
+        { "BreastDecay", kPatDecay, sizeof(kPatDecay), kDecayHookOffset, wantDecay, false, nullptr },
     };
-    for (int i = 0; i < 4; ++i) if (!specs[i].wanted) { specs[i].done = true; Log("%s fix disabled in the ini.", specs[i].name); }
+    for (int i = 0; i < kSpecs; ++i) {
+        if (specs[i].wanted) continue;
+        specs[i].done = true;
+        if (i == 4 && !isMol) continue;   // Black Water's subtitles are already in sync
+        if (i == 5) { Log("BreastDecayScale=1: breast decay left as in the original game."); continue; }
+        Log("%s fix disabled in the ini.", specs[i].name);
+    }
 
     const uint8_t* base = (const uint8_t*)exe;
     const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
@@ -488,7 +633,7 @@ static DWORD WINAPI Worker(LPVOID) {
     // has run, so keep retrying for a while.
     for (int attempt = 0; attempt < 600; ++attempt) {
         bool allDone = true;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kSpecs; ++i) {
             HookSpec& s = specs[i];
             if (s.done) continue;
             const uint8_t* hits[4] = {};
@@ -500,7 +645,9 @@ static DWORD WINAPI Worker(LPVOID) {
                 if (i == 0) InstallBreast(hook, maxVal);
                 else if (i == 1) InstallJitter(hook);
                 else if (i == 2) InstallWind(hook);
-                else InstallSpawn(hook, spawnCap);
+                else if (i == 3) InstallSpawn(hook, spawnCap);
+                else if (i == 4) InstallSubtitle(hook);
+                else InstallDecay(hook, decayScale);
                 s.done = true;
             } else if (n > 1) {
                 Log("%s: found %d matches, expected exactly 1; skipped.", s.name, n);
@@ -513,7 +660,7 @@ static DWORD WINAPI Worker(LPVOID) {
         Sleep(1000);
         if (attempt == 599) break;
     }
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < kSpecs; ++i)
         if (!specs[i].done) Log("Gave up after 10 minutes: %s pattern not found. The game version may differ.", specs[i].name);
     if (g_jitterCave) {
         // Keep an eye on the jitter fix's table: log if it ever has to drop an object that was
