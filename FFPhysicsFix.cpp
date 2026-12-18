@@ -30,6 +30,11 @@
 //    decay (3.0) is already multiplied by the time step. This only lets players change how fast
 //    the movement dies down: 1.0 = original game, lower = bouncier, higher = settles faster.
 //
+// 7. Lying-down camera turn speed (Black Water). Knocked to the ground with the camera raised, the left/right
+//    turn is passed to the game's AddYaw as a fixed step per frame (made for 30 fps), so it turned 8x too fast at
+//    240 fps. The fix multiplies that step by max(0.0625, frame time x 30), the same scaling the game's own tilt
+//    and up/down code in that camera uses.
+//
 // Load it with an ASI loader (e.g. Ultimate ASI Loader). Writes FFPhysicsFix.log next
 // to the .asi. Optional FFPhysicsFix.ini:
 //   [Settings]
@@ -42,6 +47,7 @@
 //   BreastSpawnCap=1.3
 //   FixSubtitleTiming=1   ; Mask of the Lunar Eclipse only
 //   BreastDecayScale=1.0  ; 1.0 = original game (0.1 to 4)
+//   FixGroundCameraTurn=1 ; Black Water only
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -182,6 +188,16 @@ static const uint8_t kDecayCave[0x24] = {
     0x00, 0x00, 0x80, 0x3F
 };
 static const size_t kDecayRelRet = 0x12, kDecayEndRet = 0x16, kDecayScaleOff = 0x20;
+
+// Lying-down camera turn step (Black Water exe+98F1B2, inside the crawl camera update):
+//   movaps xmm1,xmm11 ; mulss xmm1,xmm6 ; xorps xmm1,xmm14 ; mov rcx,rsi  <- hook (7 bytes) ; call AddYaw
+// xmm1 = this frame's yaw step (radians), xmm14 = sign mask. The pattern ends at the call so it does not overlap
+// FFGyro's lying-down camera hook (exe+98F1C6).
+static const uint8_t kPatGround[] = {
+    0x41, 0x0F, 0x28, 0xCB, 0xF3, 0x0F, 0x59, 0xCE, 0x41, 0x0F, 0x57, 0xCE, 0x48, 0x8B, 0xCE, 0xE8
+};
+static const size_t kGroundHookOffset = 8;
+static const uint8_t kOrigGround[7] = { 0x41, 0x0F, 0x57, 0xCE, 0x48, 0x8B, 0xCE };
 
 // ---------------------------------------------------------------------------------------
 // Machine code for the two cloth fixes (assembled offline; position independent).
@@ -555,6 +571,58 @@ static bool InstallDecay(uint8_t* hook, float scale) {
     return true;
 }
 
+static bool InstallGround(uint8_t* hook, const uint8_t* mod) {
+    if (memcmp(hook, kOrigGround, sizeof(kOrigGround)) != 0) {
+        Log("GroundCameraTurn: hook site does not contain the expected instructions; skipped.");
+        return false;
+    }
+    float vDt = 0.0f, vThirtieth = 0.0f;
+    if (!SafeReadFloat(mod + kFrameTimeRva, &vDt) || !SafeReadFloat(mod + kThirtiethRva, &vThirtieth) ||
+        !(vThirtieth > 0.0332f && vThirtieth < 0.0335f)) {
+        Log("GroundCameraTurn: unexpected game constants; skipped.");
+        return false;
+    }
+    uint8_t* cave = AllocNear(hook, 0x1000);
+    if (!cave) {
+        Log("GroundCameraTurn: could not allocate memory near the hook; skipped.");
+        return false;
+    }
+    uint8_t code[64];
+    memset(code, 0xCC, sizeof(code));
+    size_t o = 0;
+    const size_t minOff = 48;
+    auto rip = [&](const uint8_t* pre, size_t preLen, const uint8_t* target) {
+        memcpy(code + o, pre, preLen);
+        o += preLen;
+        int32_t rel = (int32_t)((intptr_t)target - (intptr_t)(cave + o + 4));
+        memcpy(code + o, &rel, 4);
+        o += 4;
+    };
+    // movss xmm0,[frame time] ; divss xmm0,[1/30] ; maxss xmm0,[0.0625]
+    const uint8_t a0[] = { 0xF3, 0x0F, 0x10, 0x05 };
+    const uint8_t a1[] = { 0xF3, 0x0F, 0x5E, 0x05 };
+    const uint8_t a2[] = { 0xF3, 0x0F, 0x5F, 0x05 };
+    rip(a0, 4, mod + kFrameTimeRva);
+    rip(a1, 4, mod + kThirtiethRva);
+    rip(a2, 4, cave + minOff);
+    // mulss xmm1,xmm0 ; then the replaced xorps xmm1,xmm14 ; mov rcx,rsi
+    const uint8_t m0[] = { 0xF3, 0x0F, 0x59, 0xC8 };
+    memcpy(code + o, m0, 4); o += 4;
+    memcpy(code + o, kOrigGround, sizeof(kOrigGround)); o += sizeof(kOrigGround);
+    // jmp hook+7
+    code[o] = 0xE9; o += 1;
+    int32_t back = (int32_t)((intptr_t)(hook + 7) - (intptr_t)(cave + o + 4));
+    memcpy(code + o, &back, 4); o += 4;
+    if (o > minOff) { Log("GroundCameraTurn: internal size error; skipped."); return false; }
+    const float minScale = 0.0625f;   // the game's own lower limit for this scale (exe+13C6F48)
+    memcpy(code + minOff, &minScale, 4);
+    memcpy(cave, code, sizeof(code));
+    FlushInstructionCache(GetCurrentProcess(), cave, sizeof(code));
+    if (!PatchJump(hook, cave, 7)) return false;
+    Log("Lying-down camera turn speed fix installed. cave=%p", (void*)cave);
+    return true;
+}
+
 struct HookSpec {
     const char* name;
     const uint8_t* pat;
@@ -600,7 +668,7 @@ static DWORD WINAPI Worker(LPVOID) {
     }
     const bool wantDecay = decayScale != 1.0f;
 
-    const int kSpecs = 6;
+    const int kSpecs = 7;
     HookSpec specs[kSpecs] = {
         { "Breast", kPatBreast, sizeof(kPatBreast), kBreastHookOffset,
           GetPrivateProfileIntA("Settings", "FixBreast", 1, g_iniPath) != 0, false,
@@ -614,12 +682,15 @@ static DWORD WINAPI Worker(LPVOID) {
         { "SubtitleTiming", kPatSub, sizeof(kPatSub), kSubHookOffset,
           isMol && GetPrivateProfileIntA("Settings", "FixSubtitleTiming", 1, g_iniPath) != 0, false, kMaskSub },
         { "BreastDecay", kPatDecay, sizeof(kPatDecay), kDecayHookOffset, wantDecay, false, nullptr },
+        { "GroundCameraTurn", kPatGround, sizeof(kPatGround), kGroundHookOffset,
+          !isMol && GetPrivateProfileIntA("Settings", "FixGroundCameraTurn", 1, g_iniPath) != 0, false, nullptr },
     };
     for (int i = 0; i < kSpecs; ++i) {
         if (specs[i].wanted) continue;
         specs[i].done = true;
         if (i == 4 && !isMol) continue;   // Black Water's subtitles are already in sync
         if (i == 5) { Log("BreastDecayScale=1: breast decay left as in the original game."); continue; }
+        if (i == 6 && isMol) continue;    // Black Water only
         Log("%s fix disabled in the ini.", specs[i].name);
     }
 
@@ -647,7 +718,8 @@ static DWORD WINAPI Worker(LPVOID) {
                 else if (i == 2) InstallWind(hook);
                 else if (i == 3) InstallSpawn(hook, spawnCap);
                 else if (i == 4) InstallSubtitle(hook);
-                else InstallDecay(hook, decayScale);
+                else if (i == 5) InstallDecay(hook, decayScale);
+                else InstallGround(hook, base);
                 s.done = true;
             } else if (n > 1) {
                 Log("%s: found %d matches, expected exactly 1; skipped.", s.name, n);
